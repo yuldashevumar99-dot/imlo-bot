@@ -9,6 +9,7 @@ Endpoints:
     POST /          Telegram webhook
 """
 import copy
+import hmac
 import html
 import json
 import os
@@ -64,6 +65,8 @@ TELEGRAM_API = f"https://api.telegram.org/bot{BOT_TOKEN}"
 MAX_INPUT_CHARS = 3000
 # Telegram's hard limit on an inline keyboard copy_text payload.
 COPY_BUTTON_LIMIT = 256
+# Telegram updates are small; anything larger is not a real update.
+MAX_BODY_BYTES = 256 * 1024
 
 _client = None
 
@@ -417,7 +420,9 @@ def handle_message(msg: dict):
     try:
         result = correct(normalize(text))
     except Exception as exc:  # noqa: BLE001 - surface any failure to the user
-        print(f"correct() failed: {type(exc).__name__}: {exc}")
+        # Truncated: provider errors can echo the request back, which would
+        # put the user's private message text into the logs.
+        print(f"correct() failed: {type(exc).__name__}: {str(exc)[:200]}")
         tg("sendMessage", chat_id=chat_id,
            text="⚠️ Xatolik yuz berdi. Birozdan soʻng qayta urinib koʻring.")
         return
@@ -508,16 +513,31 @@ class handler(BaseHTTPRequestHandler):
             "models": MODEL_CHAIN,
             "bot_token_set": bool(BOT_TOKEN),
             "model_key_set": bool(env(key_var)),
+            # Surfaced because an unset secret now hard-fails every update --
+            # better to see it here than to wonder why the bot went silent.
+            "webhook_secret_set": bool(WEBHOOK_SECRET),
         })
 
     def do_POST(self):
-        if WEBHOOK_SECRET:
-            sent = self.headers.get("X-Telegram-Bot-Api-Secret-Token")
-            if sent != WEBHOOK_SECRET:
-                self._respond(403, {"ok": False})
-                return
+        # FAIL CLOSED. An earlier version skipped the check entirely when
+        # WEBHOOK_SECRET was empty -- and env vars really do arrive mangled
+        # here (a UTF-8 BOM silently broke PROVIDER once). Without this, an
+        # unauthenticated POST could drive `chat_id` from its own body and
+        # make the bot message arbitrary chats, and burn the API quota.
+        if not WEBHOOK_SECRET:
+            print("REFUSED: WEBHOOK_SECRET is not set; refusing all updates")
+            self._respond(503, {"ok": False, "error": "not configured"})
+            return
+
+        sent = self.headers.get("X-Telegram-Bot-Api-Secret-Token") or ""
+        if not hmac.compare_digest(sent, WEBHOOK_SECRET):
+            self._respond(403, {"ok": False})
+            return
 
         length = int(self.headers.get("Content-Length") or 0)
+        if length > MAX_BODY_BYTES:
+            self._respond(413, {"ok": False})
+            return
         raw = self.rfile.read(length) if length else b"{}"
 
         # Answer 200 no matter what happens below. A non-200 makes Telegram
@@ -529,7 +549,7 @@ class handler(BaseHTTPRequestHandler):
             elif "callback_query" in update:
                 handle_callback(update["callback_query"])
         except Exception as exc:  # noqa: BLE001
-            print(f"update handling failed: {type(exc).__name__}: {exc}")
+            print(f"update handling failed: {type(exc).__name__}: {str(exc)[:200]}")
 
         self._respond(200, {"ok": True})
 

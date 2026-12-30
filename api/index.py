@@ -10,11 +10,11 @@ Endpoints:
 """
 import copy
 import hmac
-import html
 import json
 import os
 import re
 import time
+from collections import Counter
 from http.server import BaseHTTPRequestHandler
 
 import httpx
@@ -35,6 +35,9 @@ def env(name: str, default: str = "") -> str:
 
 BOT_TOKEN = env("BOT_TOKEN")
 WEBHOOK_SECRET = env("WEBHOOK_SECRET")
+# A private Telegram chat where only explicitly submitted quality feedback is
+# delivered. Leave blank to keep the feedback feature disabled.
+FEEDBACK_CHAT_ID = env("FEEDBACK_CHAT_ID")
 
 # The model layer is swappable so today's provider is never a trap, and so
 # Phase 2 can A/B them on a real Uzbek eval instead of guessing.
@@ -60,6 +63,11 @@ TRANSIENT = ("503", "429", "500", "502", "504", "UNAVAILABLE",
              "RESOURCE_EXHAUSTED", "overloaded", "high demand", "rate limit")
 
 TELEGRAM_API = f"https://api.telegram.org/bot{BOT_TOKEN}"
+# A public, static project asset. Override this for a custom domain without a
+# code change. Telegram fetches this URL directly when a user sends /start.
+WELCOME_PHOTO_URL = env("WELCOME_PHOTO_URL") or (
+    "https://imlo-bot-citrus-350c.vercel.app/imlo-welcome-v2.png"
+)
 
 # Longest input we accept. Keeps latency under Telegram's webhook patience.
 MAX_INPUT_CHARS = 3000
@@ -74,7 +82,7 @@ _client = None
 # Uzbek orthography - pure functions, no API calls
 # --------------------------------------------------------------------------
 
-# The 2026 reform (Senate-approved 2026-09-10, awaiting presidential signature):
+# The 2026 reform (signed 2026-10-21, takes effect 2027-04-22):
 #   Sh -> S-cedilla, Ch -> C-cedilla, O` -> O-umlaut, G` -> G-breve
 # `ng` is dropped from the alphabet but the combination is still written, so it
 # needs no substitution here.
@@ -87,6 +95,29 @@ _APOSTROPHES = "'‘’ʻʼ`´′"
 # One pass, not two: a second sweep would overwrite the U+02BB the first one
 # just wrote, since U+02BB is itself in the set.
 _ANY_APOSTROPHE = re.compile(f"([oOgG])?[{re.escape(_APOSTROPHES)}]")
+_PROTECTED_TOKEN = re.compile(
+    r"https?://\S+|www\.\S+|[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}|"
+    r"[@#][\w_]+|\+?\d[\d\s().-]{5,}\d|"
+    r"(?:[$€£]\s?\d[\d,.]*|\b\d[\d,.]*\s?(?:UZS|USD|EUR|so[ʻ'’]m)\b)",
+    re.IGNORECASE,
+)
+
+
+def protected_content(text: str) -> Counter:
+    """Tokens a proofreader must never alter, delete, or invent."""
+    tokens = Counter(_PROTECTED_TOKEN.findall(text))
+    # Keep emoji code points intact too. Variation selectors and joiners are
+    # harmless if the visible emoji itself remains present.
+    tokens.update(
+        char for char in text
+        if "\U0001F000" <= char <= "\U0001FAFF" or "\U00002600" <= char <= "\U000027BF"
+    )
+    return tokens
+
+
+def preserves_protected_content(original: str, corrected: str) -> bool:
+    """Reject output that damages links, handles, numbers, prices, or emoji."""
+    return protected_content(original) == protected_content(corrected)
 
 
 def normalize(text: str) -> str:
@@ -137,6 +168,154 @@ def is_cyrillic(text: str) -> bool:
     return cyr > len(letters) / 2
 
 
+# Kept local and deliberately boring: this is transliteration, not language
+# generation.  That makes the button effectively instant and avoids a second
+# paid/provider request after the user has already waited for correction.
+_CYRILLIC_MULTI = (
+    ("oʻ", "ў"), ("gʻ", "ғ"), ("ö", "ў"), ("ğ", "ғ"),
+    ("sh", "ш"), ("ch", "ч"), ("ş", "ш"), ("ç", "ч"),
+    ("yo", "ё"), ("yu", "ю"), ("ya", "я"), ("ng", "ң"), ("ts", "ц"),
+)
+_CYRILLIC_SINGLE = str.maketrans({
+    "a": "а", "b": "б", "d": "д", "f": "ф", "g": "г", "h": "ҳ",
+    "i": "и", "j": "ж", "k": "к", "l": "л", "m": "м", "n": "н",
+    "o": "о", "p": "п", "q": "қ", "r": "р", "s": "с", "t": "т",
+    "u": "у", "v": "в", "x": "х", "y": "й", "z": "з",
+    "ʼ": "ъ",
+})
+_LATIN_MULTI = (
+    ("ў", "oʻ"), ("ғ", "gʻ"), ("ш", "sh"), ("ч", "ch"),
+    ("ё", "yo"), ("ю", "yu"), ("я", "ya"), ("ң", "ng"), ("ц", "ts"),
+)
+_LATIN_SINGLE = {
+    "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e",
+    "э": "e", "ж": "j", "з": "z", "и": "i", "й": "y", "к": "k",
+    "л": "l", "м": "m", "н": "n", "о": "o", "п": "p", "қ": "q",
+    "р": "r", "с": "s", "т": "t", "у": "u", "ф": "f", "х": "x",
+    "ҳ": "h", "ъ": "ʼ",
+}
+# Script conversion is deliberately conservative. These are verified lexical
+# spellings which cannot be recovered from a one-letter mapping. They only
+# match at the start of a word, so e.g. "asirk" is never rewritten as "цирк".
+_LATIN_CYRILLIC_EXCEPTIONS = (("sirk", "цирк"),)
+_CYRILLIC_LATIN_EXCEPTIONS = (("цирк", "sirk"),)
+_PROTECTED_TOKENS = re.compile(
+    r"https?://\S+|www\.\S+|[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}|[@#][\w_]+",
+    re.IGNORECASE,
+)
+
+
+def _cyr_case(source: str, target: str) -> str:
+    """Keep an initial capital for both title case and ALL-CAPS digraphs."""
+    if source.isupper():
+        return target.upper()
+    if source[0].isupper():
+        return target[0].upper() + target[1:]
+    return target
+
+
+def _latin_case(source: str, target: str) -> str:
+    """Mirror Cyrillic title case when a letter expands to Latin text."""
+    if source.isupper():
+        return target.upper()
+    if source[0].isupper():
+        return target[0].upper() + target[1:]
+    return target
+
+
+def _transliterate_segment(text: str) -> str:
+    out = []
+    i = 0
+    lowered = text.lower()
+    while i < len(text):
+        matched_exception = False
+        if i == 0 or not text[i - 1].isalpha():
+            for latin, cyrillic in _LATIN_CYRILLIC_EXCEPTIONS:
+                if lowered.startswith(latin, i):
+                    out.append(_cyr_case(text[i:i + len(latin)], cyrillic))
+                    i += len(latin)
+                    matched_exception = True
+                    break
+        if matched_exception:
+            continue
+        for latin, cyrillic in _CYRILLIC_MULTI:
+            if lowered.startswith(latin, i):
+                out.append(_cyr_case(text[i:i + len(latin)], cyrillic))
+                i += len(latin)
+                break
+        else:
+            char = text[i]
+            # Uzbek `e` at the beginning of a word is Э; after a letter it is
+            # Е. `ye` has already been handled by the normal y + e pass.
+            if char.lower() == "e":
+                at_word_start = i == 0 or not text[i - 1].isalpha()
+                out.append(_cyr_case(char, "э" if at_word_start else "е"))
+            elif "Ѐ" <= char <= "ӿ":
+                out.append(char)
+            else:
+                out.append(char.lower().translate(_CYRILLIC_SINGLE))
+                if char.isupper() and out[-1] != char.lower():
+                    out[-1] = out[-1].upper()
+            i += 1
+    return "".join(out)
+
+
+def latin_to_cyrillic(text: str) -> str:
+    """Fast Uzbek Latin→Cyrillic transliteration preserving links and handles."""
+    normalized = normalize(text)
+    out = []
+    cursor = 0
+    for match in _PROTECTED_TOKENS.finditer(normalized):
+        out.append(_transliterate_segment(normalized[cursor:match.start()]))
+        out.append(match.group())
+        cursor = match.end()
+    out.append(_transliterate_segment(normalized[cursor:]))
+    return "".join(out)
+
+
+def _latinise_segment(text: str) -> str:
+    out = []
+    i = 0
+    lowered = text.lower()
+    while i < len(text):
+        matched_exception = False
+        if i == 0 or not text[i - 1].isalpha():
+            for cyrillic, latin in _CYRILLIC_LATIN_EXCEPTIONS:
+                if lowered.startswith(cyrillic, i):
+                    out.append(_latin_case(text[i:i + len(cyrillic)], latin))
+                    i += len(cyrillic)
+                    matched_exception = True
+                    break
+        if matched_exception:
+            continue
+        for cyrillic, latin in _LATIN_MULTI:
+            if lowered.startswith(cyrillic, i):
+                out.append(_latin_case(text[i:i + len(cyrillic)], latin))
+                i += len(cyrillic)
+                break
+        else:
+            char = text[i]
+            latin = _LATIN_SINGLE.get(char.lower())
+            if latin is None:
+                out.append(char)
+            else:
+                out.append(_latin_case(char, latin))
+            i += 1
+    return "".join(out)
+
+
+def cyrillic_to_latin(text: str) -> str:
+    """Render Uzbek Cyrillic back to standard Latin, preserving web tokens."""
+    out = []
+    cursor = 0
+    for match in _PROTECTED_TOKENS.finditer(text):
+        out.append(_latinise_segment(text[cursor:match.start()]))
+        out.append(match.group())
+        cursor = match.end()
+    out.append(_latinise_segment(text[cursor:]))
+    return "".join(out)
+
+
 # --------------------------------------------------------------------------
 # Claude
 # --------------------------------------------------------------------------
@@ -150,18 +329,26 @@ Fix ONLY these things:
 - punctuation (vergul, nuqta, so'roq belgisi, tire)
 - capitalisation
 - spacing (missing or doubled spaces)
+- clear colloquial or dialect contractions when their standard Uzbek form is
+  unambiguous
 
 NEVER do these things:
-- NEVER change word choice, tone, register, or style
-- NEVER rewrite or restructure sentences
-- NEVER "improve" phrasing that is already grammatical
-- NEVER standardise dialect. Tashkent, Fargona, Xorazm, Samarqand forms are \
-all correct Uzbek. Leave them exactly as written.
+- NEVER change the intended meaning, tone, register, or style
+- NEVER rewrite or restructure sentences beyond what standard Uzbek requires
+- NEVER make a casual message bureaucratic, literary, or overly formal
 - NEVER translate anything
 - NEVER add or remove content, greetings, or sign-offs
 
-The writer must still recognise their own voice in your output. When in doubt, \
-change nothing.
+Use contemporary standard Uzbek (adabiy oʻzbek tili). The writer must still \
+recognise their own voice: casual language may stay casual, but clear \
+nonstandard contractions should be normalised. For example, correct \
+"nimey" to "nega", "yozvosan" to "yozyapsan", and "boldi" to "boʻldi" \
+when the surrounding meaning makes the correction clear. Do not replace a \
+natural conversational word merely to sound more formal: for example, \
+"unaqa" may remain "unaqa" when it matches the speaker's casual tone.
+
+For example, correct `bu kanaqasi boldi nimey unaqa yozvosan?` to \
+`Bu qanaqasi boʻldi, nega unaqa yozyapsan?`.
 
 Code-switching: Uzbek speakers mix in Russian and English words constantly. \
 Leave those words alone unless they are plainly misspelled in their own language.
@@ -175,43 +362,17 @@ in, Cyrillic out. Never transliterate.
 Apostrophes in Latin script: write o and g with U+02BB (oʻ, gʻ). Write the \
 tutuq belgisi with U+02BC (sanʼat, isʼhoq).
 
-If the input is already correct, return it completely unchanged with an empty \
-changes list. Inventing corrections for correct text is the worst thing you \
-can do.
-
-For `changes`, list at most 8 items, shortest-first, each with the original \
-fragment, the fixed fragment, and a 2-4 word reason in Uzbek (e.g. "vergul \
-qoʻshildi", "imlo xatosi", "gap boshi")."""
+If the input is already correct, return it completely unchanged. Inventing \
+corrections for correct text is the worst thing you can do."""
 
 CORRECTION_SCHEMA = {
     "type": "object",
     "properties": {
         "corrected": {"type": "string"},
-        "changes": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "before": {"type": "string"},
-                    "after": {"type": "string"},
-                    "reason": {"type": "string"},
-                },
-                "required": ["before", "after", "reason"],
-                "additionalProperties": False,
-            },
-        },
     },
-    "required": ["corrected", "changes"],
+    "required": ["corrected"],
     "additionalProperties": False,
 }
-
-CYRILLIC_SCHEMA = {
-    "type": "object",
-    "properties": {"cyrillic": {"type": "string"}},
-    "required": ["cyrillic"],
-    "additionalProperties": False,
-}
-
 
 def _strip_unsupported(schema: dict) -> dict:
     """Gemini's response_schema is an OpenAPI 3.0 subset and rejects
@@ -345,17 +506,8 @@ def correct(text: str) -> dict:
 
 
 def to_cyrillic(text: str) -> str:
-    """Latin -> Cyrillic. An LLM call because the mapping has real exceptions
-    (word-initial e->э vs ye->е, ts->ц, tutuq->ъ) that a lookup table gets
-    subtly wrong."""
-    system = (
-        "You transliterate Uzbek from the Latin script to the Cyrillic script. "
-        "Output the Cyrillic transliteration and nothing else. Do not correct, "
-        "translate or alter the text in any way - only change the script. "
-        "Preserve emoji, #hashtags, @mentions, URLs, numbers and line breaks "
-        "exactly. Text already in Cyrillic must be returned unchanged."
-    )
-    return _json_call(system, text, CYRILLIC_SCHEMA)["cyrillic"]
+    """Compatibility wrapper for the fast local transliterator."""
+    return latin_to_cyrillic(text)
 
 
 # --------------------------------------------------------------------------
@@ -369,32 +521,108 @@ def tg(method: str, **payload):
 
 
 def result_keyboard(text: str) -> dict:
+    """Copy plus the two script-rendering options below every result."""
     rows = []
     if len(text) <= COPY_BUTTON_LIMIT:
-        rows.append([{"text": "\U0001f4cb Nusxa olish", "copy_text": {"text": text}}])
+        rows.append([{"text": "Nusxa", "copy_text": {"text": text}}])
     rows.append([
-        {"text": "\U0001f195 Yangi alifbo", "callback_data": "alpha"},
-        {"text": "\U0001f524 Кирилл", "callback_data": "cyr"},
+        {"text": "Alifbo", "callback_data": "alpha"},
+        {"text": "Кирилл", "callback_data": "cyr"},
     ])
+    if FEEDBACK_CHAT_ID:
+        rows.append([{"text": "Notoʻgʻri", "callback_data": "feedback"}])
     return {"inline_keyboard": rows}
 
 
-WELCOME = (
-    "\U0001f44b <b>Imlo</b> — oʻzbek matnini toʻgʻrilaydi.\n\n"
-    "Menga xabar yuboring — imlo, grammatika va tinish belgilarini "
-    "toʻgʻrilab qaytaraman. Uslubingizga tegmayman.\n\n"
-    "Javob ostidagi tugmalar:\n"
-    "• \U0001f4cb <b>Nusxa olish</b> — bir bosishda nusxa oling\n"
-    "• \U0001f195 <b>Yangi alifbo</b> — Ş Ç Ö Ğ "
-    "(2026-yil islohoti, <i>loyiha</i>)\n"
-    "• \U0001f524 <b>Кирилл</b> — kirill yozuviga oʻtkazish\n\n"
-    "Hoziroq matn yuborib koʻring."
+FEEDBACK_PROMPT_PREFIX = "Imlo-feedback-v1"
+FEEDBACK_ANSWER_MARKER = "Bot javobi:\n"
+FEEDBACK_INSTRUCTION = (
+    "\n\nNima notoʻgʻri ekanini va kutilgan variantni shu xabarga javob qilib "
+    "yozing. Zarur boʻlsa asl matnni ham qoʻshing. Bu ixtiyoriy fikr faqat "
+    "Imlo sifatini yaxshilash uchun ko‘rib chiqiladi."
 )
+
+
+def _feedback_answer_from_reply(msg: dict) -> str | None:
+    """Return the bot answer only for an explicit reply to our feedback prompt."""
+    reply_text = (msg.get("reply_to_message") or {}).get("text") or ""
+    if not reply_text.startswith(FEEDBACK_PROMPT_PREFIX + "\n"):
+        return None
+    body = reply_text.removeprefix(FEEDBACK_PROMPT_PREFIX + "\n")
+    if not body.startswith(FEEDBACK_ANSWER_MARKER):
+        return None
+    return body.removeprefix(FEEDBACK_ANSWER_MARKER).removesuffix(FEEDBACK_INSTRUCTION)
+
+
+def handle_feedback_submission(msg: dict) -> bool:
+    """Forward only a voluntarily submitted report, without identity metadata."""
+    bot_answer = _feedback_answer_from_reply(msg)
+    if bot_answer is None:
+        return False
+
+    chat_id = msg["chat"]["id"]
+    if not FEEDBACK_CHAT_ID:
+        tg("sendMessage", chat_id=chat_id,
+           text="Fikr qabul qilish hozircha yoqilmagan.")
+        return True
+
+    report = (
+        "Imlo uchun ixtiyoriy sifat fikri\n\n"
+        f"Bot javobi:\n{bot_answer}\n\n"
+        f"Foydalanuvchi izohi:\n{(msg.get('text') or '').strip()}"
+    )
+    delivered = tg("sendMessage", chat_id=FEEDBACK_CHAT_ID, text=report)
+    if delivered.get("ok"):
+        tg("sendMessage", chat_id=chat_id,
+           text="Rahmat. Fikringiz sifatni yaxshilash uchun yuborildi.")
+    else:
+        tg("sendMessage", chat_id=chat_id,
+           text="Fikrni yuborib boʻlmadi. Keyinroq qayta urinib koʻring.")
+    return True
+
+
+WELCOME = (
+    "<b>Imlo</b> — oʻzbekcha matningizni toʻgʻrilaydi.\n\n"
+    "Imlo, grammatika va tinish belgilarini tuzataman. Uslubingiz, soʻz "
+    "tanlovingiz o‘zgarishsiz qoladi.\n\n"
+    "<b>Masalan</b>\n"
+    "❌ <i>salom ustoz bugun darsga borolmayman</i>\n"
+    "✅ <b>Salom, ustoz. Bugun darsga bora olmayman.</b>\n\n"
+    "<b>Javobdagi tugmalar</b>\n"
+    "Nusxa olish · Alifbo (Ş Ç Ö Ğ) · Kirill\n\n"
+    "Matningizni yuboring va sinab koʻring."
+)
+
+PRIVACY = (
+    "<b>Maxfiylik</b>\n\n"
+    "Imlo xabarlaringizni alohida maʼlumotlar bazasida saqlamaydi va chat "
+    "tarixini yuritmaydi. Matn faqat tuzatish uchun Gemini xizmatiga yuboriladi, "
+    "javob qaytarilgach bot tomonidan saqlanmaydi.\n\n"
+    "Telegram, Vercel va Gemini o‘z xizmat siyosatlariga muvofiq texnik "
+    "maʼlumotlarni qayta ishlashi mumkin. Parol, karta raqami yoki boshqa juda "
+    "maxfiy maʼlumotlarni yubormang.\n\n"
+    "<b>Notoʻgʻri</b> tugmasi bo‘lsa, faqat siz ixtiyoriy yuborgan fikr bot "
+    "sifatini yaxshilash uchun alohida ko‘rib chiqishga yuboriladi."
+)
+
+
+def send_welcome(chat_id: int):
+    """Send a visual, compact welcome with a graceful text-only fallback."""
+    response = tg(
+        "sendPhoto", chat_id=chat_id, photo=WELCOME_PHOTO_URL,
+        caption=WELCOME, parse_mode="HTML",
+    )
+    if not response.get("ok"):
+        # A temporary Telegram image-fetch failure must not make /start silent.
+        tg("sendMessage", chat_id=chat_id, text=WELCOME, parse_mode="HTML")
 
 
 def handle_message(msg: dict):
     chat_id = msg["chat"]["id"]
     text = (msg.get("text") or "").strip()
+
+    if handle_feedback_submission(msg):
+        return
 
     if not text:
         tg("sendMessage", chat_id=chat_id,
@@ -403,7 +631,11 @@ def handle_message(msg: dict):
         return
 
     if text.startswith("/start") or text.startswith("/help"):
-        tg("sendMessage", chat_id=chat_id, text=WELCOME, parse_mode="HTML")
+        send_welcome(chat_id)
+        return
+
+    if text.startswith("/privacy"):
+        tg("sendMessage", chat_id=chat_id, text=PRIVACY, parse_mode="HTML")
         return
 
     if text.startswith("/"):
@@ -415,10 +647,18 @@ def handle_message(msg: dict):
                 f"Iltimos, {MAX_INPUT_CHARS} belgidan qisqaroq yuboring.")
         return
 
+    source = normalize(text)
     tg("sendChatAction", chat_id=chat_id, action="typing")
 
     try:
-        result = correct(normalize(text))
+        result = correct(source)
+        # Prompt instructions alone are not enough for the things users most
+        # need preserved. One retry handles a rare model slip; the safe
+        # fallback is the user's normalised original rather than damaged data.
+        if not preserves_protected_content(source, result["corrected"]):
+            result = correct(source)
+        if not preserves_protected_content(source, result["corrected"]):
+            result = {"corrected": source}
     except Exception as exc:  # noqa: BLE001 - surface any failure to the user
         # Truncated: provider errors can echo the request back, which would
         # put the user's private message text into the logs.
@@ -428,24 +668,10 @@ def handle_message(msg: dict):
         return
 
     corrected = result["corrected"]
-    changes = result.get("changes") or []
-
-    if changes:
-        lines = [f"✅ <b>{len(changes)} ta oʻzgarish</b>"]
-        for c in changes[:8]:
-            lines.append(
-                f"• <s>{html.escape(c['before'])}</s> → "
-                f"<b>{html.escape(c['after'])}</b> "
-                f"<i>({html.escape(c['reason'])})</i>"
-            )
-        header = "\n".join(lines)
-    else:
-        header = "✅ <b>Matn toʻgʻri yozilgan</b> — xato topilmadi."
-
-    tg("sendMessage", chat_id=chat_id, text=header, parse_mode="HTML")
-    # The corrected text goes out as its own clean message so tap-and-hold copy
-    # gets exactly the text and nothing else. No parse_mode - user content must
-    # never be interpreted as markup.
+    # The result is intentionally one clean reply, rather than a report card,
+    # text card and button card. The user's original message provides the
+    # before-state; the reply is the after-state and is easy to scan or copy.
+    # No parse_mode: user content must never be interpreted as markup.
     tg("sendMessage", chat_id=chat_id, text=corrected,
        reply_markup=result_keyboard(corrected))
 
@@ -461,11 +687,21 @@ def handle_callback(cq: dict):
         tg("answerCallbackQuery", callback_query_id=cq["id"])
         return
 
+    if data == "feedback":
+        tg("answerCallbackQuery", callback_query_id=cq["id"], text="Fikr yuborish")
+        tg(
+            "sendMessage", chat_id=chat_id,
+            text=(FEEDBACK_PROMPT_PREFIX + "\n" + FEEDBACK_ANSWER_MARKER + current
+                  + FEEDBACK_INSTRUCTION),
+            reply_to_message_id=message_id,
+        )
+        return
+
     try:
         if data == "alpha":
-            # Idempotent and script-safe, so it needs no stored state.
-            new_text = to_new_alphabet(current)
-            notice = "Yangi alifbo (loyiha)"
+            latin = cyrillic_to_latin(current) if is_cyrillic(current) else current
+            new_text = to_new_alphabet(latin)
+            notice = "Yangi alifbo (2027-yil 22-apreldan)"
         elif data == "cyr":
             new_text = to_cyrillic(current)
             notice = "Кирилл"
@@ -480,9 +716,12 @@ def handle_callback(cq: dict):
 
     tg("answerCallbackQuery", callback_query_id=cq["id"], text=notice)
 
-    if new_text != current:
-        tg("editMessageText", chat_id=chat_id, message_id=message_id,
-           text=new_text, reply_markup=result_keyboard(new_text))
+    # Keep the original correction intact. A conversion is a new, clean
+    # message so users can compare versions and choose either one. Send even
+    # when the chosen representation is already active: a tap should never
+    # look as if it was ignored.
+    tg("sendMessage", chat_id=chat_id, text=new_text,
+       reply_markup=result_keyboard(new_text))
 
 
 # --------------------------------------------------------------------------

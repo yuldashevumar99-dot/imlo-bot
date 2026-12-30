@@ -26,26 +26,23 @@ NAME = "Imlo — oʻzbek matnini toʻgʻrilash"
 
 # The bio on the bot's profile page. Max 120 chars.
 SHORT_DESCRIPTION = (
-    "Matn yuboring — imlo, grammatika va tinish belgilarini toʻgʻrilayman. "
-    "Yangi alifbo: Ş Ç Ö Ğ"
+    "Matn yuboring — imlo, grammatika va tinish belgilarini tuzataman."
 )
 
 # Shown in an empty chat, before the first message. Max 512 chars.
 DESCRIPTION = (
-    "Men oʻzbekcha matningizdagi imlo, grammatika va tinish belgilari "
-    "xatolarini toʻgʻrilayman.\n\n"
-    "Uslubingizga, soʻz tanlovingizga va shevangizga tegmayman — faqat "
-    "xatolarni tuzataman.\n\n"
-    "Javob ostidagi tugmalar:\n"
-    "\U0001f4cb Nusxa olish — bir bosishda nusxa oling\n"
-    "\U0001f195 Yangi alifbo — Ş Ç Ö Ğ (2026-yil islohoti, loyiha)\n"
-    "\U0001f524 Кирилл — kirill yozuviga oʻtkazish\n\n"
-    "Matn yuboring va sinab koʻring."
+    "Oʻzbekcha matndagi imlo, grammatika va tinish belgilarini tuzataman. "
+    "Uslubingiz va soʻz tanlovingiz o‘zgarishsiz qoladi.\n\n"
+    "Masalan:\n"
+    "salom ustoz bugun darsga borolmayman\n"
+    "→ Salom, ustoz. Bugun darsga bora olmayman.\n\n"
+    "Matningizni yuboring va sinab koʻring."
 )
 
 COMMANDS = [
     {"command": "start", "description": "Botni ishga tushirish"},
     {"command": "help", "description": "Qanday ishlaydi?"},
+    {"command": "privacy", "description": "Maxfiylik haqida"},
 ]
 
 
@@ -69,6 +66,9 @@ def main():
             status = "OK  " if r.get("ok") else "FAIL"
             detail = "" if r.get("ok") else f"  {r.get('description')}"
             print(f"{status} {method}{detail}")
+
+    print("\nProfile photo is set manually in BotFather with /setuserpic.")
+    print("Use the generated asset: public/imlo-avatar.png")
 
 
 if __name__ == "__main__":
